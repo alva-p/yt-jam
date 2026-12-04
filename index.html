@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jam</title>
+<style>
+  :root { color-scheme: dark; --bg: #0f0f0f; --card: #1f1f1f; --fg: #f1f1f1; --mut: #aaa; --acc: #f03; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px system-ui, sans-serif; }
+  main { max-width: 720px; margin: auto; padding: 16px; }
+  #player { display: block; width: 100%; aspect-ratio: 16/9; height: auto; background: #000; border: 0; border-radius: 12px; }
+  h2 { font-size: 1.1rem; margin: 16px 0 4px; }
+  .row { display: flex; gap: 8px; margin: 12px 0; flex-wrap: wrap; }
+  button { background: var(--acc); color: #fff; border: 0; border-radius: 20px; padding: 10px 16px; font: inherit; font-weight: 600; cursor: pointer; }
+  button.alt { background: var(--card); }
+  input { flex: 1; min-width: 0; padding: 10px 14px; border-radius: 20px; border: 1px solid #333; background: var(--card); color: var(--fg); font: inherit; }
+  .item { padding: 10px 12px; border-radius: 8px; cursor: pointer; }
+  .item:hover { background: var(--card); }
+  .item.now { color: var(--acc); font-weight: 600; }
+  details { margin: 4px 0; border-left: 2px solid #333; }
+  details .item { padding-left: 20px; }
+  summary { padding: 10px 12px; cursor: pointer; color: var(--mut); font-weight: 600; }
+  /* modo liviano: el player al mínimo que permite YouTube (200px de alto) => baja la calidad que elige */
+  body.lite #player { width: min(356px, 100%); height: 200px; aspect-ratio: auto; }
+  #lists { display: none; }
+  #join { position: fixed; inset: 0; z-index: 1; display: grid; place-items: center; background: var(--bg); padding: 16px; text-align: center; }
+  #join p { color: var(--mut); max-width: 420px; }
+</style>
+</head>
+<body>
+<div id="join">
+  <div>
+    <h1>🎧 Jam</h1>
+    <p>Todos escuchan lo mismo y cualquiera puede pausar, saltar o agregar canciones.<br>
+      Para no ver anuncios, iniciá sesión con tu YouTube Premium en youtube.com en este navegador.</p>
+    <button id="joinBtn" disabled>Unirme</button>
+  </div>
+</div>
+<main>
+  <div id="player"></div>
+  <h2 id="now"></h2>
+  <div class="row">
+    <button id="toggle"></button>
+    <button id="next" class="alt">⏭ Siguiente</button>
+    <button id="share" class="alt">🔗 Copiar link</button>
+    <button id="lite" class="alt">🪶 Modo liviano</button>
+  </div>
+  <form id="add" class="row">
+    <input id="url" placeholder="Link de una canción o playlist de YouTube / YouTube Music" required>
+    <button>Agregar</button>
+  </form>
+  <div id="queue"></div>
+</main>
+<div id="lists"></div>
+<script>
+const $ = id => document.getElementById(id);
+const api = '/api/' + location.pathname.split('/').pop();
+const post = b => fetch(api, { method: 'POST', body: JSON.stringify(b) });
+let s = null, recv = 0, player = null, quiet = 0;
+const closed = new Set(); // playlists que el usuario plegó
+
+const cur = () => s && s.queue[s.i];
+const want = () => s.t + (s.paused ? 0 : (Date.now() - recv) / 1000); // posición que debería tener ahora
+// lo que hacemos nosotros al player no se reenvía como acción del usuario
+const cmd = (f, ...a) => { quiet = Date.now() + 1500; player[f](...a); };
+
+function render() {
+  $('now').textContent = cur() ? cur().title : 'Nada sonando: agregá una canción';
+  $('toggle').textContent = s.paused ? '▶ Play' : '⏸ Pausa';
+  const out = [];
+  let box = null;
+  s.queue.forEach((q, k) => {
+    const el = document.createElement('div');
+    el.textContent = `${k + 1}. ${q.title}`;
+    el.className = 'item' + (k === s.i ? ' now' : '');
+    el.onclick = () => post({ op: 'jump', to: k });
+    if (!q.g) { box = null; return out.push(el); }
+    if (box?.gid !== q.g.id) { // temas seguidos de la misma playlist van juntos en una sublista plegable
+      box = document.createElement('details');
+      box.gid = q.g.id;
+      box.open = !closed.has(q.g.id);
+      const d = box;
+      d.ontoggle = () => d.open ? closed.delete(q.g.id) : closed.add(q.g.id);
+      box.append(document.createElement('summary'));
+      out.push(box);
+    }
+    box.append(el);
+    box.firstChild.textContent = `📃 ${q.g.name} · ${box.children.length - 1} temas`;
+  });
+  $('queue').replaceChildren(...out);
+}
+
+function sync() {
+  if (!s || !player?.getPlayerState) return;
+  const c = cur(), st = player.getPlayerState();
+  if (!c) return st === 1 && cmd('pauseVideo');
+  if (player.getVideoData().video_id !== c.v) return cmd(s.paused ? 'cueVideoById' : 'loadVideoById', c.v, want());
+  // ponytail: tolerancia de 2s sin compensar latencia; adelantar desde la barra del video no se comparte
+  if (st !== 5 && Math.abs(player.getCurrentTime() - want()) > 2) cmd('seekTo', want(), true);
+  if (s.paused && st === 1) cmd('pauseVideo');
+  if (!s.paused && ![0, 1, 3].includes(st)) cmd('playVideo');
+}
+
+function onState(e) {
+  if (!s) return;
+  if (e.data === 0) return post({ op: 'next', from: s.i }); // terminó la canción
+  if (Date.now() < quiet) return;
+  if (e.data === 2 && !s.paused) post({ op: 'pause' });   // alguien pausó desde el video
+  if (e.data === 1 && s.paused) post({ op: 'play' });
+}
+
+window.onYouTubeIframeAPIReady = () => $('joinBtn').disabled = false;
+
+$('joinBtn').onclick = () => {
+  $('join').remove();
+  player = new YT.Player('player', { playerVars: { playsinline: 1 }, events: { onReady: sync, onStateChange: onState } });
+  new EventSource(api).onmessage = e => { s = JSON.parse(e.data); recv = Date.now(); render(); sync(); };
+  setInterval(sync, 1000);
+};
+
+$('toggle').onclick = () => post({ op: s.paused ? 'play' : 'pause' });
+$('next').onclick = () => post({ op: 'next', from: s.i });
+$('share').onclick = async () => {
+  try { await navigator.clipboard.writeText(location.href); $('share').textContent = '✅ Copiado'; }
+  catch { prompt('Copiá este link:', location.href); }
+};
+// los ids de una playlist salen del player oficial (sin API key): se carga en un player aparte sin reproducir
+const playlistIds = list => new Promise((ok, fail) => {
+  const el = document.createElement('div');
+  $('lists').append(el);
+  const done = ids => { clearInterval(tick); clearTimeout(to); p.destroy(); $('lists').replaceChildren(); ids ? ok(ids) : fail(); };
+  const p = new YT.Player(el, { playerVars: { listType: 'playlist', list } });
+  const tick = setInterval(() => { const ids = p.getPlaylist?.(); if (ids?.length) done(ids); }, 300);
+  const to = setTimeout(() => done(null), 10000);
+});
+
+$('add').onsubmit = async e => {
+  e.preventDefault();
+  const text = $('url').value.trim(), btn = $('add').querySelector('button');
+  const v = text.match(/(?:v=|youtu\.be\/|shorts\/|^)([\w-]{11})(?:[&?#/]|$)/)?.[1];
+  const list = text.match(/[?&]list=([\w-]{10,80})/)?.[1];
+  const asList = list && (!v || confirm('¿Agregar la playlist entera? (Cancelar = solo esta canción)'));
+  if (!asList && !v) return alert('Ese link no parece de YouTube.');
+  btn.disabled = true; btn.textContent = 'Agregando…';
+  try {
+    const res = asList ? await post({ op: 'list', list, vs: (await playlistIds(list)).slice(0, 200) }) : await post({ op: 'add', v });
+    if (!res.ok) throw 0;
+    $('url').value = '';
+  } catch {
+    alert(asList ? 'No se pudo leer la playlist (¿es privada?).' : 'No se pudo agregar: el video no existe o no permite reproducirse fuera de YouTube.');
+  }
+  btn.disabled = false; btn.textContent = 'Agregar';
+};
+
+// modo liviano: se recuerda por navegador
+const setLite = on => {
+  document.body.classList.toggle('lite', on);
+  $('lite').textContent = on ? '🎬 Ver video grande' : '🪶 Modo liviano';
+  try { localStorage.lite = on ? '1' : ''; } catch {}
+};
+try { setLite(!!localStorage.lite); } catch { setLite(false); }
+$('lite').onclick = () => setLite(!document.body.classList.contains('lite'));
+</script>
+<script src="https://www.youtube.com/iframe_api"></script>
+</body>
+</html>
